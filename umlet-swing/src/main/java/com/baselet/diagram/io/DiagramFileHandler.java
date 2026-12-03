@@ -9,12 +9,18 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.io.UnsupportedEncodingException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 
+import javax.swing.JCheckBox;
 import javax.swing.JFileChooser;
 import javax.swing.JOptionPane;
 import javax.swing.filechooser.FileFilter;
@@ -260,8 +266,122 @@ public class DiagramFileHandler {
 
 	}
 
+	private static final class ZoneInfo {
+		final int zoneId;
+		final String hostUrl;
+		final String referrerUrl;
+
+		ZoneInfo(int zoneId, String hostUrl, String referrerUrl) {
+			this.zoneId = zoneId;
+			this.hostUrl = hostUrl;
+			this.referrerUrl = referrerUrl;
+		}
+	}
+
+	private static ZoneInfo readZoneIdentifier(File targetFile) {
+		if (targetFile == null) {
+			return null;
+		}
+		String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+		if (!os.contains("win")) {
+			return null;
+		}
+		try {
+			Path adsPath = Paths.get(targetFile.getAbsolutePath() + ":Zone.Identifier");
+			if (!Files.exists(adsPath)) {
+				return null;
+			}
+			int zoneId = -1;
+			String hostUrl = null;
+			String referrerUrl = null;
+			for (String rawLine : Files.readAllLines(adsPath, StandardCharsets.UTF_8)) {
+				String line = rawLine.trim();
+				if (line.startsWith("ZoneId=")) {
+					try {
+						zoneId = Integer.parseInt(line.substring("ZoneId=".length()).trim());
+					}
+					catch (NumberFormatException ignored) {
+						// Ignore malformed ZoneId line
+					}
+				}
+				else if (line.startsWith("HostUrl=")) {
+					hostUrl = line.substring("HostUrl=".length()).trim();
+				}
+				else if (line.startsWith("ReferrerUrl=")) {
+					referrerUrl = line.substring("ReferrerUrl=".length()).trim();
+				}
+			}
+			if (zoneId == 3 || zoneId == 4) {
+				return new ZoneInfo(zoneId, hostUrl, referrerUrl);
+			}
+		}
+		catch (InvalidPathException | IOException ignored) {
+			// Non-NTFS filesystem, missing ADS, or unreadable stream
+		}
+		return null;
+	}
+
+	private static void removeZoneIdentifier(File targetFile) {
+		if (targetFile == null) {
+			return;
+		}
+		try {
+			Path adsPath = Paths.get(targetFile.getAbsolutePath() + ":Zone.Identifier");
+			Files.deleteIfExists(adsPath);
+		}
+		catch (InvalidPathException | IOException e) {
+			log.warn("Could not remove Zone.Identifier stream for " + targetFile.getAbsolutePath(), e);
+		}
+	}
+
+	private boolean confirmUntrustedZoneFile(File targetFile) {
+		ZoneInfo zone = readZoneIdentifier(targetFile);
+		if (zone == null) {
+			return true;
+		}
+
+		String zoneLabel = (zone.zoneId == 4) ? "4 (Restricted Sites)" : "3 (Internet)";
+		StringBuilder message = new StringBuilder();
+		message.append("This file has a Windows Zone.Identifier mark indicating it came from an untrusted source.\n\n")
+				.append("File: ").append(targetFile.getAbsolutePath()).append("\n")
+				.append("Zone: ").append(zoneLabel).append("\n");
+		if (zone.hostUrl != null && !zone.hostUrl.isEmpty()) {
+			message.append("Source URL: ").append(zone.hostUrl).append("\n");
+		}
+		if (zone.referrerUrl != null && !zone.referrerUrl.isEmpty()) {
+			message.append("Referrer: ").append(zone.referrerUrl).append("\n");
+		}
+		message.append("\nReview the raw file before opening if you do not trust its source. Open anyway?");
+
+		JCheckBox removeMarkCheckbox = new JCheckBox("Remove Zone.Identifier mark (unblock file) after confirming", false);
+		Object[] dialogContent = new Object[] { message.toString(), removeMarkCheckbox };
+
+		java.awt.Component parent = (CurrentGui.getInstance().getGui() != null)
+				? CurrentGui.getInstance().getGui().getMainFrame()
+				: null;
+
+		int choice = JOptionPane.showConfirmDialog(
+				parent,
+				dialogContent,
+				"Untrusted File Warning",
+				JOptionPane.YES_NO_OPTION,
+				JOptionPane.WARNING_MESSAGE
+		);
+
+		if (choice == JOptionPane.YES_OPTION) {
+			if (removeMarkCheckbox.isSelected()) {
+				removeZoneIdentifier(targetFile);
+			}
+			return true;
+		}
+		return false;
+	}
+
 	public void doOpen() {
 		try {
+			if (!confirmUntrustedZoneFile(file)) {
+				return;
+			}
 			SAXParserFactory spf = SAXParserFactory.newInstance();
 			if (Config.getInstance().isSecureXmlProcessing()) {
 				// use secure xml processing (see https://www.owasp.org/index.php/XML_External_Entity_(XXE)_Prevention_Cheat_Sheet#JAXP_DocumentBuilderFactory.2C_SAXParserFactory_and_DOM4J)
